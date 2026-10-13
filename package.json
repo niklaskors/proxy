@@ -1,0 +1,15 @@
+{
+  "name": "proxy",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "vm": "bash scripts/start-vm.sh",
+    "vm:down": "bash scripts/start-vm.sh down",
+    "vm:status": "bash scripts/start-vm.sh status",
+    "chrome": "tsx scripts/attach-chrome.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "tsx": "^4"
+  }
+}
