@@ -3,10 +3,12 @@
 Chrome on the host, network identity of the Lima `bridge` VM.
 
 - `scripts/start-vm.sh` — boots the Lima VM (`~/.lima/bridge`, Alpine, bridged
-  networking via `lima0`) and exposes a **SOCKS5 proxy on the host**
-  (`127.0.0.1:1080`) implemented as an SSH dynamic forward. Connections —
-  including DNS — egress from the VM's bridged interface, so the LAN sees the
-  VM's MAC/DHCP identity, not the host's.
+  networking via `lima0`) and exposes two proxies on the host over one ssh
+  connection: **SOCKS5 on `127.0.0.1:1080`** (an SSH dynamic forward) and
+  **HTTP/HTTPS on `127.0.0.1:3128`** (tinyproxy in the VM, forwarded with `-L`;
+  HTTPS goes through it with `CONNECT`). Connections — including DNS — egress
+  from the VM's bridged interface, so the LAN sees the VM's MAC/DHCP identity,
+  not the host's.
 - `scripts/attach-chrome.ts` — launches host Chrome with the dedicated
   `~/.chrome-bridged` profile through that SOCKS proxy, with a DevTools
   (CDP) endpoint on `127.0.0.1:9222`.
@@ -23,7 +25,7 @@ Node 22.18 or newer runs it directly, so no `npm install` is needed.
 ## Usage
 
 ```sh
-proxy               # start VM + socks5 tunnel (same as proxy up)
+proxy               # start VM + tunnel (same as proxy up)
 proxy chrome        # attach Chrome through the tunnel
 proxy status        # vm / tunnel / bridged-ip state
 proxy down          # stop the tunnel (VM keeps running)
@@ -35,6 +37,12 @@ eval "$(proxy env --unset)"         # …and stops using it
 ```
 
 Open a URL directly: `proxy chrome https://ifconfig.me`
+
+`shell` and `env` set `HTTPS_PROXY` / `HTTP_PROXY` (and lowercase) to the HTTP proxy
+`http://127.0.0.1:3128`, which clients without SOCKS support need (Claude Code, npm, Node), and `ALL_PROXY`
+to `socks5h://127.0.0.1:1080`. Either way hostnames are resolved in the VM, so DNS doesn't leak. They also
+set `NODE_USE_ENV_PROXY=1`, so Node's `fetch` uses the proxy, and `PROXY_ACTIVE` for your prompt. Programs
+that ignore these variables, such as `ssh`, still go out directly.
 
 ### Autostart
 
@@ -50,12 +58,21 @@ kept in the foreground, so launchd restarts it when it drops (after sleep or a n
 `proxy down` stops it until `proxy up` or the next login. It runs at login, not at boot, since the VM is your
 user's. Overrides such as `SOCKS_PORT` set when enabling are kept in the agent.
 
-`shell` and `env` set `ALL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` (and lowercase) to
-`socks5h://127.0.0.1:1080`, so DNS is resolved in the VM too, plus `PROXY_ACTIVE` for your prompt. Only
-programs that honour those variables use the tunnel (curl, git, brew, pip, …); others, such as `ssh` or
-Node's `fetch`, still go out directly.
-
 The `npm run vm`, `vm:status`, `vm:down` and `chrome` scripts still work too.
+
+### System proxy
+
+```sh
+proxy system on       # macOS proxy → the VM, for the active network service
+proxy system status
+proxy system off
+```
+
+Sets the HTTP, HTTPS (`127.0.0.1:3128`) and SOCKS (`127.0.0.1:1080`) proxies of the network service
+carrying the default route (e.g. Wi-Fi; `PROXY_SERVICE` picks another), with local addresses bypassed.
+Apps that use the system proxy — Safari, Chrome, the cmux browser, most native apps — then go through the
+VM; terminal tools still go by the environment variables above. While it is on, those apps have no internet
+when the tunnel is down, and a switch to another network service (e.g. Ethernet) isn't covered.
 
 ## Environment overrides
 
@@ -63,8 +80,10 @@ The `npm run vm`, `vm:status`, `vm:down` and `chrome` scripts still work too.
 | -------------------- | ---------------------- | ------------------ |
 | `LIMA_VM`            | `bridge`               | `start-vm.sh`      |
 | `SOCKS_PORT`         | `1080`                 | both               |
+| `HTTP_PORT`          | `3128`                 | `start-vm.sh`, `proxy` |
 | `SOCKS_BIND` / `SOCKS_HOST` | `127.0.0.1`     | both               |
 | `VM_DNS`             | LAN gateway on `lima0` | `start-vm.sh`      |
+| `PROXY_SERVICE`      | service of the default route | `proxy system` |
 | `CHROME_BIN`         | autodetected           | `attach-chrome.ts` |
 | `CHROME_PROFILE`     | `~/.chrome-bridged`    | `attach-chrome.ts` |
 | `CHROME_DEBUG_PORT`  | `9222`                 | `attach-chrome.ts` |

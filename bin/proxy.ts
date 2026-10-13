@@ -10,8 +10,9 @@ import { fileURLToPath } from "node:url";
 
 const USAGE = `Usage: proxy [up|down|status|ip]
        proxy chrome [URL...] [CHROME_FLAGS...]
-  up       start the VM and the SOCKS5 proxy on 127.0.0.1:1080 (default)
-  down     stop the SOCKS5 proxy (the VM keeps running)
+  up       start the VM and the tunnel (default): SOCKS5 on 127.0.0.1:1080 and
+           HTTP/HTTPS on 127.0.0.1:3128
+  down     stop the tunnel (the VM keeps running)
   status   show the VM, proxy and bridged-IP state
   ip       print the VM's bridged-interface IP
   chrome   launch host Chrome through the proxy, with DevTools on 127.0.0.1:9222
@@ -22,8 +23,13 @@ const USAGE = `Usage: proxy [up|down|status|ip]
   autostart enable|disable|status
            start the VM and tunnel when you log in, and restart the tunnel when it drops
            (a LaunchAgent; enable also starts it now, disable stops the tunnel)
+  system on|off|status
+           set macOS's proxy (HTTP, HTTPS and SOCKS) for the active network service, so apps
+           such as Safari, Chrome and the cmux browser go through the VM; while it is on, those
+           apps have no internet when the tunnel is down. $PROXY_SERVICE picks the service
 
-shell and env only reach programs that honour ALL_PROXY / HTTPS_PROXY (curl, git, brew, …).
+shell and env set HTTPS_PROXY / HTTP_PROXY to the HTTP proxy (Claude Code, npm, Node's fetch,
+curl, git, brew, …) and ALL_PROXY to SOCKS5; programs that ignore them still go out directly.
 Environment overrides are listed in the README.`;
 
 // Node resolves the ~/.local/bin symlink, so this is the clone's scripts/.
@@ -31,30 +37,44 @@ const scripts = (name: string) => fileURLToPath(new URL(`../scripts/${name}`, im
 
 const SOCKS_HOST = process.env.SOCKS_BIND ?? process.env.SOCKS_HOST ?? "127.0.0.1";
 const SOCKS_PORT = process.env.SOCKS_PORT ?? "1080";
+const HTTP_PORT = process.env.HTTP_PORT ?? "3128";
 // socks5h: hostnames are resolved in the VM too, so DNS doesn't leak from the host.
-const PROXY_URL = `socks5h://${SOCKS_HOST}:${SOCKS_PORT}`;
-const PROXY_VARS = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
+const SOCKS_URL = `socks5h://${SOCKS_HOST}:${SOCKS_PORT}`;
+// Also for HTTPS (CONNECT); the proxy in the VM resolves hostnames, so no DNS leak here either.
+const HTTP_URL = `http://${SOCKS_HOST}:${HTTP_PORT}`;
 const NO_PROXY = "localhost,127.0.0.1,::1";
+const PROXY_VARS: Record<string, string> = {
+  ALL_PROXY: SOCKS_URL,
+  all_proxy: SOCKS_URL,
+  HTTPS_PROXY: HTTP_URL,
+  https_proxy: HTTP_URL,
+  HTTP_PROXY: HTTP_URL,
+  http_proxy: HTTP_URL,
+  NO_PROXY,
+  no_proxy: NO_PROXY,
+  NODE_USE_ENV_PROXY: "1", // Node >= 24's fetch and http honour the variables only with this
+  PROXY_ACTIVE: HTTP_URL,
+};
+
+const listening = (port: string) => spawnSync("nc", ["-z", SOCKS_HOST, port]).status === 0;
 
 function requireProxy(): void {
-  if (spawnSync("nc", ["-z", SOCKS_HOST, SOCKS_PORT]).status !== 0) {
-    console.error(`proxy: no SOCKS proxy on ${SOCKS_HOST}:${SOCKS_PORT}, run: proxy up`);
-    process.exit(1);
+  for (const port of [SOCKS_PORT, HTTP_PORT]) {
+    if (!listening(port)) {
+      console.error(`proxy: nothing listening on ${SOCKS_HOST}:${port}, run: proxy up`);
+      process.exit(1);
+    }
   }
 }
 
-function proxyEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, NO_PROXY, no_proxy: NO_PROXY, PROXY_ACTIVE: PROXY_URL };
-  for (const name of PROXY_VARS) env[name] = PROXY_URL;
-  return env;
-}
+const proxyEnv = (): NodeJS.ProcessEnv => ({ ...process.env, ...PROXY_VARS });
 
 const AGENT_LABEL = "com.user.proxy";
 const AGENT_PLIST = path.join(homedir(), "Library", "LaunchAgents", `${AGENT_LABEL}.plist`);
 const AGENT_LOG = path.join(homedir(), "Library", "Logs", "proxy.log");
 const AGENT_TARGET = `gui/${process.getuid?.()}`;
 // Overrides set when enabling are kept for the LaunchAgent, which has no shell environment.
-const AGENT_ENV_VARS = ["LIMA_VM", "SOCKS_BIND", "SOCKS_PORT", "VM_DNS"];
+const AGENT_ENV_VARS = ["LIMA_VM", "SOCKS_BIND", "SOCKS_PORT", "HTTP_PORT", "VM_DNS"];
 
 const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -132,42 +152,100 @@ function autostart(action: string | undefined): never {
   }
 }
 
+const BYPASS_DOMAINS = ["localhost", "127.0.0.1", "::1", "*.local", "169.254.0.0/16"];
+
+const networksetup = (...args: string[]) => spawnSync("networksetup", args, { encoding: "utf8" });
+
+// The network service (e.g. "Wi-Fi") whose device carries the default route.
+function activeService(): string {
+  if (process.env.PROXY_SERVICE) return process.env.PROXY_SERVICE;
+  const route = spawnSync("route", ["-n", "get", "default"], { encoding: "utf8" }).stdout ?? "";
+  const device = route.match(/interface: (\S+)/)?.[1];
+  const order = networksetup("-listnetworkserviceorder").stdout ?? "";
+  for (const [, service, dev] of order.matchAll(/^\(\d+\) (.+)\n\(Hardware Port: .*, Device: (\S*)\)/gm)) {
+    if (device && dev === device) return service;
+  }
+  console.error(`proxy: no network service for the default route (${device ?? "none"}); set PROXY_SERVICE, e.g. Wi-Fi`);
+  process.exit(1);
+}
+
+function systemProxy(action: string | undefined): never {
+  const service = activeService();
+  const run = (...args: string[]) => {
+    const res = networksetup(...args);
+    if (res.status !== 0 || /error|requires admin/i.test(res.stdout + res.stderr)) {
+      console.error(`proxy: networksetup ${args.join(" ")} failed: ${(res.stderr || res.stdout).trim()}`);
+      console.error("proxy: changing the system proxy may need an admin, try: sudo proxy system " + action);
+      process.exit(1);
+    }
+  };
+  switch (action) {
+    case "on":
+      requireProxy();
+      run("-setwebproxy", service, SOCKS_HOST, HTTP_PORT);
+      run("-setsecurewebproxy", service, SOCKS_HOST, HTTP_PORT);
+      run("-setsocksfirewallproxy", service, SOCKS_HOST, SOCKS_PORT);
+      run("-setproxybypassdomains", service, ...BYPASS_DOMAINS);
+      console.log(`system proxy on for ${service}: http/https ${HTTP_URL}, socks ${SOCKS_HOST}:${SOCKS_PORT}`);
+      process.exit(0);
+    case "off":
+      run("-setwebproxystate", service, "off");
+      run("-setsecurewebproxystate", service, "off");
+      run("-setsocksfirewallproxystate", service, "off");
+      console.log(`system proxy off for ${service}`);
+      process.exit(0);
+    case "status": {
+      const get = (flag: string) => {
+        const out = networksetup(flag, service).stdout ?? "";
+        const field = (name: string) => out.match(new RegExp(`^${name}: (.*)$`, "m"))?.[1] ?? "";
+        return field("Enabled") === "Yes" ? `${field("Server")}:${field("Port")}` : "off";
+      };
+      console.log(`service: ${service}`);
+      console.log(`http:    ${get("-getwebproxy")}`);
+      console.log(`https:   ${get("-getsecurewebproxy")}`);
+      console.log(`socks:   ${get("-getsocksfirewallproxy")}`);
+      process.exit(0);
+    }
+    default:
+      console.error("proxy: usage: proxy system on|off|status");
+      process.exit(2);
+  }
+}
+
 const [command = "up", ...rest] = process.argv.slice(2);
 
 let result;
 switch (command) {
   case "autostart":
     autostart(rest[0]);
+  case "system":
+    systemProxy(rest[0]);
+  case "shell": {
+    requireProxy();
+    const [cmd, ...args] = rest.length ? rest : [process.env.SHELL ?? "/bin/zsh"];
+    if (!rest.length) console.error(`proxy: subshell through ${HTTP_URL} / ${SOCKS_URL}; exit to leave`);
+    result = spawnSync(cmd, args, { stdio: "inherit", env: proxyEnv() });
+    break;
+  }
+  case "env":
+    if (rest[0] === "--unset") {
+      console.log(`unset ${Object.keys(PROXY_VARS).join(" ")}`);
+    } else {
+      requireProxy();
+      for (const [name, value] of Object.entries(PROXY_VARS)) console.log(`export ${name}='${value}'`);
+    }
+    process.exit(0);
   case "up":
     // With autostart on, let launchd run the tunnel so it is restarted when it drops.
     if (existsSync(AGENT_PLIST) && launchctl("kickstart", `${AGENT_TARGET}/${AGENT_LABEL}`).status === 0) {
       console.error("proxy: starting the autostart agent…");
-      for (let i = 0; i < 120 && spawnSync("nc", ["-z", SOCKS_HOST, SOCKS_PORT]).status !== 0; i++) {
+      for (let i = 0; i < 120 && !(listening(SOCKS_PORT) && listening(HTTP_PORT)); i++) {
         spawnSync("sleep", ["0.5"]);
       }
       result = spawnSync("bash", [scripts("start-vm.sh"), "status"], { stdio: "inherit" });
       break;
     }
   // falls through
-  case "shell": {
-    requireProxy();
-    const [cmd, ...args] = rest.length ? rest : [process.env.SHELL ?? "/bin/zsh"];
-    if (!rest.length) console.error(`proxy: subshell through ${PROXY_URL}; exit to leave`);
-    result = spawnSync(cmd, args, { stdio: "inherit", env: proxyEnv() });
-    break;
-  }
-  case "env":
-    if (rest[0] === "--unset") {
-      console.log(`unset ${[...PROXY_VARS, "NO_PROXY", "no_proxy", "PROXY_ACTIVE"].join(" ")}`);
-    } else {
-      requireProxy();
-      const env = proxyEnv();
-      for (const name of [...PROXY_VARS, "NO_PROXY", "no_proxy", "PROXY_ACTIVE"]) {
-        console.log(`export ${name}='${env[name]}'`);
-      }
-    }
-    process.exit(0);
-  case "up":
   case "down":
   case "status":
   case "ip":

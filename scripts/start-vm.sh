@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Start the Lima "bridge" VM and expose a SOCKS5 proxy to it on the host.
+# Start the Lima "bridge" VM and expose two proxies to it on the host:
 #
-# The proxy is an SSH dynamic forward (-D): a SOCKS5 listener on the host whose
-# connections — including DNS, because clients use socks5h semantics — egress
-# from the VM's bridged interface (lima0), i.e. the VM's own MAC/DHCP identity
-# on the LAN.
+# - SOCKS5 on 127.0.0.1:1080, an SSH dynamic forward (-D). Connections, and DNS
+#   because clients use socks5h semantics, egress from the VM's bridged
+#   interface (lima0), i.e. the VM's own MAC/DHCP identity on the LAN.
+# - HTTP on 127.0.0.1:3128 (also HTTPS, via CONNECT), tinyproxy in the VM
+#   reached through the same ssh connection (-L). For clients that don't speak
+#   SOCKS, such as Claude Code and Node; the VM resolves hostnames here too.
 #
 # Usage:
-#   scripts/start-vm.sh up       # start VM + SOCKS tunnel (default)
+#   scripts/start-vm.sh up       # start VM + tunnel (default)
 #   scripts/start-vm.sh serve    # same, tunnel in the foreground (for launchd)
-#   scripts/start-vm.sh down     # stop the SOCKS tunnel (VM keeps running)
+#   scripts/start-vm.sh down     # stop the tunnel (VM keeps running)
 #   scripts/start-vm.sh status   # show VM / tunnel / bridged-IP state
 #   scripts/start-vm.sh ip       # print the VM's bridged-interface IP
 
@@ -18,6 +20,8 @@ set -euo pipefail
 VM_NAME="${LIMA_VM:-bridge}"
 SOCKS_BIND="${SOCKS_BIND:-127.0.0.1}"
 SOCKS_PORT="${SOCKS_PORT:-1080}"
+HTTP_PORT="${HTTP_PORT:-3128}"
+VM_HTTP_PORT=8888 # tinyproxy, listening on the VM's loopback only
 
 LIMA_DIR="${HOME}/.lima/${VM_NAME}"
 SSH_CONFIG="${LIMA_DIR}/ssh.config"
@@ -38,8 +42,26 @@ require_instance() {
 }
 
 port_listening() {
-  nc -z "$SOCKS_BIND" "$SOCKS_PORT" >/dev/null 2>&1
+  nc -z "$SOCKS_BIND" "${1:-$SOCKS_PORT}" >/dev/null 2>&1
 }
+
+tunnel_up() {
+  port_listening "$SOCKS_PORT" && port_listening "$HTTP_PORT"
+}
+
+# Own connection rather than Lima's ControlMaster: forwards added to the shared
+# master outlive our ssh process, so `down` could never close them.
+TUNNEL_ARGS=(
+  -F "$SSH_CONFIG" "$SSH_HOST"
+  -N
+  -D "${SOCKS_BIND}:${SOCKS_PORT}"
+  -L "${SOCKS_BIND}:${HTTP_PORT}:127.0.0.1:${VM_HTTP_PORT}"
+  -o ControlMaster=no
+  -o ControlPath=none
+  -o ExitOnForwardFailure=yes
+  -o ServerAliveInterval=30
+  -o ServerAliveCountMax=3
+)
 
 ensure_vm_running() {
   local state
@@ -68,33 +90,56 @@ ensure_vm_dns() {
   log "vm dns via ${dns} (lan gateway)"
 }
 
+# tinyproxy in the VM, on its loopback only (the ssh -L forward reaches it).
+# No ConnectPort lines, so CONNECT (HTTPS) works to any port; no Via header, so
+# the proxy doesn't announce itself.
+TINYPROXY_CONF="# managed by proxy/scripts/start-vm.sh
+User tinyproxy
+Group tinyproxy
+Port ${VM_HTTP_PORT}
+Listen 127.0.0.1
+Allow 127.0.0.1
+Timeout 600
+MaxClients 100
+DisableViaHeader Yes
+Syslog On
+LogLevel Warning"
+
+ensure_http_proxy() {
+  limactl shell "$VM_NAME" -- sudo sh -c "
+    set -e
+    command -v tinyproxy >/dev/null || apk add -q tinyproxy
+    if [ \"\$(cat /etc/tinyproxy/tinyproxy.conf 2>/dev/null)\" != '${TINYPROXY_CONF}' ]; then
+      printf '%s\n' '${TINYPROXY_CONF}' > /etc/tinyproxy/tinyproxy.conf
+      rc-service tinyproxy restart >/dev/null 2>&1 || true
+    fi
+    rc-update add tinyproxy default >/dev/null 2>&1 || true
+    rc-service tinyproxy status >/dev/null 2>&1 || rc-service tinyproxy start >/dev/null
+  " || die "could not start tinyproxy in vm '${VM_NAME}'"
+  log "vm http proxy (tinyproxy) on its 127.0.0.1:${VM_HTTP_PORT}"
+}
+
 ensure_tunnel() {
-  if port_listening; then
-    log "socks5 proxy already listening on ${SOCKS_BIND}:${SOCKS_PORT}"
+  if tunnel_up; then
+    log "tunnel already up: socks5 ${SOCKS_BIND}:${SOCKS_PORT}, http ${SOCKS_BIND}:${HTTP_PORT}"
     return
   fi
-  log "starting socks5 tunnel ${SOCKS_BIND}:${SOCKS_PORT} → ${SSH_HOST}…"
-  ssh -F "$SSH_CONFIG" "$SSH_HOST" \
-    -N \
-    -D "${SOCKS_BIND}:${SOCKS_PORT}" \
-    -o ControlMaster=no \
-    -o ControlPath=none \
-    -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=30 \
-    -o ServerAliveCountMax=3 \
-    >>"$SSH_LOG" 2>&1 &
+  # an older tunnel without the http forward
+  port_listening "$SOCKS_PORT" && { stop_tunnel; sleep 1; }
+  log "starting tunnel → ${SSH_HOST}…"
+  ssh "${TUNNEL_ARGS[@]}" >>"$SSH_LOG" 2>&1 &
   local pid=$!
   echo "$pid" >"$SSH_PIDFILE"
   local i
   for i in $(seq 1 30); do
-    if port_listening; then
-      log "socks5 proxy ready on ${SOCKS_BIND}:${SOCKS_PORT} (pid ${pid})"
+    if tunnel_up; then
+      log "tunnel ready: socks5 ${SOCKS_BIND}:${SOCKS_PORT}, http ${SOCKS_BIND}:${HTTP_PORT} (pid ${pid})"
       return
     fi
     kill -0 "$pid" 2>/dev/null || die "ssh tunnel exited — see ${SSH_LOG}"
     sleep 0.5
   done
-  die "timed out waiting for socks5 proxy on ${SOCKS_BIND}:${SOCKS_PORT}"
+  die "timed out waiting for the tunnel on ${SOCKS_BIND}:${SOCKS_PORT} / ${HTTP_PORT}"
 }
 
 # Foreground mode for launchd (proxy autostart): start the VM, then keep the
@@ -104,20 +149,15 @@ ensure_tunnel() {
 serve() {
   ensure_vm_running
   ensure_vm_dns
-  if port_listening; then
+  ensure_http_proxy
+  if port_listening "$SOCKS_PORT" || port_listening "$HTTP_PORT"; then
     stop_tunnel
     sleep 1
-    port_listening && die "${SOCKS_BIND}:${SOCKS_PORT} is in use by something else"
+    port_listening "$SOCKS_PORT" && die "${SOCKS_BIND}:${SOCKS_PORT} is in use by something else"
+    port_listening "$HTTP_PORT" && die "${SOCKS_BIND}:${HTTP_PORT} is in use by something else"
   fi
-  log "serving socks5 tunnel ${SOCKS_BIND}:${SOCKS_PORT} → ${SSH_HOST}"
-  ssh -F "$SSH_CONFIG" "$SSH_HOST" \
-    -N \
-    -D "${SOCKS_BIND}:${SOCKS_PORT}" \
-    -o ControlMaster=no \
-    -o ControlPath=none \
-    -o ExitOnForwardFailure=yes \
-    -o ServerAliveInterval=30 \
-    -o ServerAliveCountMax=3 &
+  log "serving tunnel: socks5 ${SOCKS_BIND}:${SOCKS_PORT}, http ${SOCKS_BIND}:${HTTP_PORT} → ${SSH_HOST}"
+  ssh "${TUNNEL_ARGS[@]}" &
   local pid=$!
   echo "$$" >"$SSH_PIDFILE"
   trap 'kill "$pid" 2>/dev/null; rm -f "$SSH_PIDFILE"; exit 0' TERM INT
@@ -131,13 +171,13 @@ stop_tunnel() {
     local pid
     pid="$(cat "$SSH_PIDFILE")"
     if kill "$pid" 2>/dev/null; then
-      log "stopped socks5 tunnel (pid ${pid})"
+      log "stopped tunnel (pid ${pid})"
     else
-      log "socks5 tunnel (pid ${pid}) was not running"
+      log "tunnel (pid ${pid}) was not running"
     fi
     rm -f "$SSH_PIDFILE"
   else
-    log "no socks5 tunnel pidfile — nothing to stop"
+    log "no tunnel pidfile — nothing to stop"
   fi
 }
 
@@ -151,10 +191,15 @@ status() {
   local state
   state="$(vm_state)"
   echo "vm:     ${VM_NAME} (${state:-not registered})"
-  if port_listening; then
+  if port_listening "$SOCKS_PORT"; then
     echo "socks5: listening on ${SOCKS_BIND}:${SOCKS_PORT}"
   else
     echo "socks5: down"
+  fi
+  if port_listening "$HTTP_PORT"; then
+    echo "http:   listening on ${SOCKS_BIND}:${HTTP_PORT}"
+  else
+    echo "http:   down"
   fi
   local ip
   ip="$(bridged_ip || true)"
@@ -164,7 +209,7 @@ status() {
 main() {
   require_instance
   case "${1:-up}" in
-    up)     ensure_vm_running; ensure_vm_dns; ensure_tunnel ;;
+    up)     ensure_vm_running; ensure_vm_dns; ensure_http_proxy; ensure_tunnel ;;
     serve)  serve ;;
     down)   stop_tunnel ;;
     status) status ;;
