@@ -37,6 +37,16 @@ user-writable copy) and Lima's sudoers entry (`/private/etc/sudoers.d/lima`), th
 `limactl create --name=bridge lima.yaml` and starts the VM. Each step is skipped when already done, so
 rerun it after changing the bridged interface in `~/.lima/_config/networks.yaml`.
 
+On a network that intercepts TLS (Zscaler and the like) the VM has to trust the interception CA, or
+`apk` can't install anything. `setup-vm.sh` exports the CA certificates of the macOS System keychain
+(where MDM puts corporate CAs) to `~/.lima/_config/bridge-ca-certs.pem` and gives them to the VM;
+`CA_CERTS=<file.pem>` uses a file instead, `CA_CERTS=none` none.
+
+`lima.yaml` also works around three quirks of Alpine's cloud image, each commented there: cloud-init
+locks Lima's user, which Alpine's PAM-less sshd treats as "no logins at all"; sshd refuses TCP
+forwarding by default; and `dhcpcd` ignores the route metrics that make `lima0` the default route,
+which would send traffic out through Lima's NAT, i.e. the host.
+
 ## Usage
 
 ```sh
@@ -95,6 +105,7 @@ when the tunnel is down, and a switch to another network service (e.g. Ethernet)
 | -------------------- | ---------------------- | ------------------ |
 | `LIMA_VM`            | `bridge`               | `start-vm.sh`, `setup-vm.sh` |
 | `BRIDGE_INTERFACE`   | `en0` (Lima's default) | `setup-vm.sh`      |
+| `CA_CERTS`           | System keychain CAs    | `setup-vm.sh`      |
 | `SOCKS_PORT`         | `1080`                 | both               |
 | `HTTP_PORT`          | `3128`                 | `start-vm.sh`, `proxy` |
 | `SOCKS_BIND` / `SOCKS_HOST` | `127.0.0.1`     | both               |

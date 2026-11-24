@@ -7,6 +7,10 @@
 # Lima's sudoers entry; setup-vm.sh installs both. Which host interface is
 # bridged is set in ~/.lima/_config/networks.yaml (networks.bridged.interface,
 # en0 by default).
+#
+# On networks that intercept TLS (Zscaler and the like), the VM must trust the
+# interception CA or apk can't fetch packages; setup-vm.sh passes the CAs from
+# the macOS System keychain as caCerts.files.
 minimumLimaVersion: 2.0.0
 
 base:
@@ -29,10 +33,61 @@ networks:
 - lima: bridged
 
 provision:
-# tinyproxy backs the HTTP proxy on the host's 127.0.0.1:3128; start-vm.sh
-# writes its config and (re)starts it on every `up`.
+# Extra CAs (caCerts): cloud-init writes them to /usr/local/share/ca-certificates
+# but Alpine's cloud image lacks update-ca-certificates, so they never reach the
+# bundle and apk fails on TLS-intercepting networks. Append them to the bundle
+# (dependency scripts run before Lima installs packages), then install the
+# proper tool so later updates keep them.
+- mode: dependency
+  script: |
+    #!/bin/sh
+    set -eu
+    bundle=/etc/ssl/certs/ca-certificates.crt
+    for c in /usr/local/share/ca-certificates/*.crt; do
+      [ -f "$c" ] || continue
+      grep -qF "$(sed -n 2p "$c")" "$bundle" || cat "$c" >>"$bundle"
+    done
+    if ! command -v update-ca-certificates >/dev/null; then
+      apk add -q ca-certificates && update-ca-certificates >/dev/null 2>&1 || true
+    fi
+# Egress must go out lima0, not Lima's NAT (eth0), or the LAN sees the host.
+# cloud-init asks for that with route metrics in /etc/network/interfaces, but
+# Alpine's dhcpcd ignores them and numbers routes by interface (eth0 wins).
+# Set the metrics in dhcpcd.conf and rebind so they apply on this boot too.
 - mode: system
   script: |
     #!/bin/sh
     set -eu
-    command -v tinyproxy >/dev/null || apk add -q tinyproxy
+    conf=/etc/dhcpcd.conf
+    if ! grep -q '^# proxy: route metrics' "$conf"; then
+      printf '\n# proxy: route metrics\ninterface lima0\nmetric 100\ninterface eth0\nmetric 200\n' >>"$conf"
+      dhcpcd -n lima0 >/dev/null 2>&1 || true
+      dhcpcd -n eth0 >/dev/null 2>&1 || true
+    fi
+# Alpine's sshd has no PAM, so it refuses even key logins for an account whose
+# password field starts with "!" (locked: cloud-init writes "!*" for Lima's
+# user), and Lima then never gets in. "*" means "no password" without "locked".
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    sed -i -E 's/^({{.User}}):![^:]*:/\1:*:/' /etc/shadow
+# Alpine's sshd_config sets AllowTcpForwarding no, which would refuse the
+# SOCKS (-D) and HTTP (-L) forwards of start-vm.sh. The drop-in is read first,
+# and sshd keeps the first value it sees.
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    conf=/etc/ssh/sshd_config.d/00-proxy-forwarding.conf
+    if [ ! -f "$conf" ]; then
+      printf 'AllowTcpForwarding local\n' > "$conf"
+      rc-service sshd reload >/dev/null 2>&1 || true
+    fi
+# tinyproxy backs the HTTP proxy on the host's 127.0.0.1:3128; start-vm.sh
+# writes its config and (re)starts it on every `up` (and installs it, if this
+# failed, e.g. before the network was up).
+- mode: system
+  script: |
+    #!/bin/sh
+    command -v tinyproxy >/dev/null || apk add -q tinyproxy || true

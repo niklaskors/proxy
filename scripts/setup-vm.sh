@@ -69,12 +69,39 @@ else
   sudo install -o root -g wheel -m 440 "$tmp" "$SUDOERS"
 fi
 
+# Extra CAs for the guest: networks that intercept TLS (Zscaler, …) re-sign
+# with a corporate CA that macOS trusts via the System keychain, but the VM
+# doesn't. Export the CA certificates from there (CA_CERTS=<pem> to use a file
+# instead, CA_CERTS=none for none). Rewritten on every run; Lima reads the file
+# at each VM start.
+export_system_cas() {
+  local pem cert
+  pem="$(security find-certificate -a -p /Library/Keychains/System.keychain 2>/dev/null)" || return 0
+  # one cert at a time; keep those with basicConstraints CA:TRUE
+  while IFS= read -r -d $'\x1e' cert; do
+    [[ -n "$cert" ]] || continue
+    if printf '%s\n' "$cert" | openssl x509 -noout -text 2>/dev/null | grep -q 'CA:TRUE'; then
+      printf '%s\n' "$cert"
+    fi
+  done < <(printf '%s\n' "$pem" | awk '/-----END CERTIFICATE-----/ { print; printf "\x1e"; next } { print }')
+}
+
+CA_FILE="${HOME}/.lima/_config/${VM_NAME}-ca-certs.pem"
+case "${CA_CERTS:-system}" in
+  none)   : >"$CA_FILE" ;;
+  system) export_system_cas >"$CA_FILE" ;;
+  *)      [[ -f "$CA_CERTS" ]] || die "CA_CERTS: no such file ${CA_CERTS}"
+          cp "$CA_CERTS" "$CA_FILE" ;;
+esac
+log "guest CA certs: $(grep -c 'BEGIN CERTIFICATE' "$CA_FILE" || true) in ${CA_FILE}"
+
 # 3. the instance
 if limactl list -q 2>/dev/null | grep -qx "$VM_NAME"; then
   log "instance '${VM_NAME}' already exists"
 else
   log "creating instance '${VM_NAME}' from ${REPO_DIR}/lima.yaml"
-  limactl create --tty=false --name="$VM_NAME" "${REPO_DIR}/lima.yaml"
+  limactl create --tty=false --name="$VM_NAME" \
+    --set ".caCerts.files = [\"${CA_FILE}\"]" "${REPO_DIR}/lima.yaml"
 fi
 [[ "$(limactl list --format '{{.Status}}' "$VM_NAME")" == Running ]] || limactl start "$VM_NAME"
 
