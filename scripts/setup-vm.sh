@@ -42,7 +42,14 @@ fi
 if [[ ! -f "$NETWORKS_YAML" ]]; then
   limactl sudoers >/dev/null 2>&1 || true # makes Lima write its default config
 fi
-if [[ -n "${BRIDGE_INTERFACE:-}" && -f "$NETWORKS_YAML" ]]; then
+[[ -f "$NETWORKS_YAML" ]] || die "Lima did not write ${NETWORKS_YAML}"
+# Lima's default points at whatever socket_vmnet it finds first — Homebrew's
+# user-owned copy, which it then refuses. Use the root-owned one.
+if ! grep -qE "^  socketVMNet: \"?${SOCKET_VMNET}\"?\$" "$NETWORKS_YAML"; then
+  sed -i '' -E "s|^(  socketVMNet:).*|\\1 \"${SOCKET_VMNET}\"|" "$NETWORKS_YAML"
+  log "networks.yaml: socketVMNet → ${SOCKET_VMNET}"
+fi
+if [[ -n "${BRIDGE_INTERFACE:-}" ]]; then
   # the "interface:" line inside the "bridged:" block
   awk -v ifc="$BRIDGE_INTERFACE" '
     /^  [a-z]+:/ { in_bridged = ($1 == "bridged:") }
