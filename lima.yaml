@@ -1,0 +1,38 @@
+# Lima "bridge" VM: Alpine with a bridged NIC (lima0) on the host's LAN, so its
+# traffic carries the VM's own MAC/DHCP identity. Created by scripts/setup-vm.sh:
+#
+#   limactl create --name=bridge lima.yaml
+#
+# The bridged network needs socket_vmnet (root-owned, /opt/socket_vmnet) and
+# Lima's sudoers entry; setup-vm.sh installs both. Which host interface is
+# bridged is set in ~/.lima/_config/networks.yaml (networks.bridged.interface,
+# en0 by default).
+minimumLimaVersion: 2.0.0
+
+base:
+- template:_images/alpine-3.24
+
+cpus: 1
+memory: 512MiB
+disk: 4GiB
+
+# Nothing from the host is shared into the VM; it only relays traffic.
+mounts: []
+
+containerd:
+  system: false
+  user: false
+
+networks:
+# First (and only) extra NIC → lima0 in the guest. Lima's own user-mode
+# interface (eth0) stays for ssh; start-vm.sh points DNS at the LAN gateway.
+- lima: bridged
+
+provision:
+# tinyproxy backs the HTTP proxy on the host's 127.0.0.1:3128; start-vm.sh
+# writes its config and (re)starts it on every `up`.
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    command -v tinyproxy >/dev/null || apk add -q tinyproxy

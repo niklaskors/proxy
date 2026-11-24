@@ -22,6 +22,21 @@ ln -s "$PWD/bin/proxy.ts" ~/.local/bin/proxy   # any directory on your PATH
 The link must point at `bin/proxy.ts` inside the clone (not a copy of it): it runs the scripts in `scripts/`.
 Node 22.18 or newer runs it directly, so no `npm install` is needed.
 
+### The VM
+
+`lima.yaml` defines the `bridge` VM: Alpine, no host mounts, and one bridged NIC (`lima0`) via
+socket_vmnet. Create it once (needs `brew install lima`; asks for your password via sudo):
+
+```sh
+scripts/setup-vm.sh                        # bridges en0
+BRIDGE_INTERFACE=en7 scripts/setup-vm.sh   # …or another host interface
+```
+
+It installs socket_vmnet root-owned at `/opt/socket_vmnet/bin` (Lima won't use Homebrew's
+user-writable copy) and Lima's sudoers entry (`/private/etc/sudoers.d/lima`), then runs
+`limactl create --name=bridge lima.yaml` and starts the VM. Each step is skipped when already done, so
+rerun it after changing the bridged interface in `~/.lima/_config/networks.yaml`.
+
 ## Usage
 
 ```sh
@@ -78,7 +93,8 @@ when the tunnel is down, and a switch to another network service (e.g. Ethernet)
 
 | Variable             | Default                | Used by            |
 | -------------------- | ---------------------- | ------------------ |
-| `LIMA_VM`            | `bridge`               | `start-vm.sh`      |
+| `LIMA_VM`            | `bridge`               | `start-vm.sh`, `setup-vm.sh` |
+| `BRIDGE_INTERFACE`   | `en0` (Lima's default) | `setup-vm.sh`      |
 | `SOCKS_PORT`         | `1080`                 | both               |
 | `HTTP_PORT`          | `3128`                 | `start-vm.sh`, `proxy` |
 | `SOCKS_BIND` / `SOCKS_HOST` | `127.0.0.1`     | both               |

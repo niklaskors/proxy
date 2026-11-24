@@ -38,7 +38,7 @@ vm_state() {
 
 require_instance() {
   [[ -f "$SSH_CONFIG" ]] ||
-    die "no ssh config at ${SSH_CONFIG} — instance '${VM_NAME}' not created yet"
+    die "no ssh config at ${SSH_CONFIG} — instance '${VM_NAME}' not created yet — run scripts/setup-vm.sh"
 }
 
 port_listening() {
@@ -68,7 +68,7 @@ ensure_vm_running() {
   state="$(vm_state)"
   case "$state" in
     Running) log "vm '${VM_NAME}' is running" ;;
-    "")      die "instance '${VM_NAME}' is not registered — create it first (limactl create/start <lima.yaml>)" ;;
+    "")      die "instance '${VM_NAME}' is not registered — create it first: scripts/setup-vm.sh" ;;
     *)       log "starting vm '${VM_NAME}' (state: ${state})…"
              limactl start "$VM_NAME"
              ;;
