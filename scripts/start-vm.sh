@@ -12,6 +12,8 @@
 #   scripts/start-vm.sh up       # start VM + tunnel (default)
 #   scripts/start-vm.sh serve    # same, tunnel in the foreground (for launchd)
 #   scripts/start-vm.sh down     # stop the tunnel (VM keeps running)
+#   scripts/start-vm.sh renew    # renew the VM's DHCP lease on lima0 (after a network change)
+#   scripts/start-vm.sh restart  # down, renew, up
 #   scripts/start-vm.sh status   # show VM / tunnel / bridged-IP state
 #   scripts/start-vm.sh ip       # print the VM's bridged-interface IP
 
@@ -75,19 +77,24 @@ ensure_vm_running() {
   esac
 }
 
-# Make the VM resolve DNS via the LAN gateway on lima0 instead of Lima's
-# internal forwarder (192.168.5.3), which would leak lookups through the host
-# resolver and defeat the bridged identity.
+# Make the VM resolve DNS via the LAN's resolvers on lima0 instead of Lima's
+# internal forwarder (192.168.5.x), which would leak lookups through the host
+# resolver and defeat the bridged identity. Use the DNS servers from lima0's
+# DHCP lease: the gateway isn't always a resolver (offices often hand out
+# public ones). Fall back to the gateway when the lease names none.
 ensure_vm_dns() {
   local gw dns
-  gw="$(limactl shell "$VM_NAME" -- ip -4 route show default 2>/dev/null |
-    awk '/dev lima0/ { print $3; exit }')" || return 0
+  gw="$(limactl shell "$VM_NAME" -- ip -4 route show default dev lima0 2>/dev/null |
+    awk '{ print $3; exit }')" || return 0
   [[ -n "$gw" ]] || return 0
-  dns="${VM_DNS:-$gw}"
+  dns="${VM_DNS:-$(limactl shell "$VM_NAME" -- sudo dhcpcd -U -4 lima0 2>/dev/null |
+    sed -n "s/^domain_name_servers='\{0,1\}\([^']*\)'\{0,1\}$/\1/p")}"
+  dns="${dns:-$gw}"
+  local conf
+  conf="$(printf 'nameserver %s\n' $dns)"
   limactl shell "$VM_NAME" -- sudo sh -c "
-    grep -q '^nameserver ${dns}\$' /etc/resolv.conf ||
-      printf 'nameserver %s\n' '${dns}' > /etc/resolv.conf"
-  log "vm dns via ${dns} (lan gateway)"
+    [ \"\$(cat /etc/resolv.conf)\" = '${conf}' ] || printf '%s\n' '${conf}' > /etc/resolv.conf"
+  log "vm dns via ${dns// /, } (lima0 $([[ "$dns" == "$gw" ]] && echo gateway || echo dhcp))"
 }
 
 # tinyproxy in the VM, on its loopback only (the ssh -L forward reaches it).
@@ -142,12 +149,40 @@ ensure_tunnel() {
   die "timed out waiting for the tunnel on ${SOCKS_BIND}:${SOCKS_PORT} / ${HTTP_PORT}"
 }
 
+# Watchdog settings for serve: probe the whole path (ssh forward, tinyproxy, VM
+# DNS and egress over lima0) through the local HTTP proxy every interval.
+WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-20}"
+WATCHDOG_FAILS="${WATCHDOG_FAILS:-2}" # consecutive failed probes before recovering
+PROBE_URL="${PROBE_URL:-http://connectivitycheck.gstatic.com/generate_204}"
+
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+probe() {
+  [[ "$(curl -s -o /dev/null -m 8 -x "http://${SOCKS_BIND}:${HTTP_PORT}" -w '%{http_code}' "$PROBE_URL")" == 204 ]]
+}
+
+host_gateway() {
+  route -n get default 2>/dev/null | awk '/gateway:/ { print $2; exit }'
+}
+
+# Renew lima0's lease and redo DNS/tinyproxy; in a subshell, since die exits.
+recover_vm() {
+  ( renew_lease && ensure_vm_dns && ensure_http_proxy ) || log "$(ts) recovery step failed"
+}
+
 # Foreground mode for launchd (proxy autostart): start the VM, then keep the
-# tunnel in the foreground. The pidfile holds this shell's pid, so `down` sends
-# it TERM and it exits 0 (launchd leaves it stopped); if ssh dies on its own
-# (sleep, network change) it exits 1 and launchd starts it again.
+# tunnel in the foreground and watch it. The pidfile holds this shell's pid, so
+# `down` sends it TERM and it exits 0 (launchd leaves it stopped). If ssh dies
+# (sleep, VM gone) or the proxy stays broken after a lease renewal, it exits 1
+# and launchd starts it again.
+#
+# ssh can stay up while nothing gets out of the VM: after the Mac joins another
+# network, lima0 keeps the old lease until it expires. So the watchdog renews
+# the lease when the Mac's default gateway changes, and when probes through the
+# proxy keep failing.
 serve() {
   ensure_vm_running
+  ( renew_lease ) || true
   ensure_vm_dns
   ensure_http_proxy
   if port_listening "$SOCKS_PORT" || port_listening "$HTTP_PORT"; then
@@ -156,14 +191,57 @@ serve() {
     port_listening "$SOCKS_PORT" && die "${SOCKS_BIND}:${SOCKS_PORT} is in use by something else"
     port_listening "$HTTP_PORT" && die "${SOCKS_BIND}:${HTTP_PORT} is in use by something else"
   fi
-  log "serving tunnel: socks5 ${SOCKS_BIND}:${SOCKS_PORT}, http ${SOCKS_BIND}:${HTTP_PORT} → ${SSH_HOST}"
+  log "$(ts) serving tunnel: socks5 ${SOCKS_BIND}:${SOCKS_PORT}, http ${SOCKS_BIND}:${HTTP_PORT} → ${SSH_HOST}"
   ssh "${TUNNEL_ARGS[@]}" &
-  local pid=$!
+  local pid=$! sleeper=""
   echo "$$" >"$SSH_PIDFILE"
-  trap 'kill "$pid" 2>/dev/null; rm -f "$SSH_PIDFILE"; exit 0' TERM INT
-  wait "$pid" || true
+  trap 'kill "$pid" $sleeper 2>/dev/null; rm -f "$SSH_PIDFILE"; exit 0' TERM INT
+
+  local fails=0 gw last_gw
+  last_gw="$(host_gateway)"
+  while kill -0 "$pid" 2>/dev/null; do
+    # background sleep + wait, so TERM (proxy down) is handled right away
+    sleep "$WATCHDOG_INTERVAL" & sleeper=$!
+    wait "$sleeper" 2>/dev/null || true
+    sleeper=""
+    kill -0 "$pid" 2>/dev/null || break
+
+    gw="$(host_gateway)"
+    if [[ -z "$gw" ]]; then
+      fails=0 # the Mac is offline; nothing to fix in the VM
+      continue
+    fi
+    if [[ "$gw" != "$last_gw" ]]; then
+      log "$(ts) host network changed (gateway ${last_gw:-none} → ${gw}), renewing the vm lease"
+      last_gw="$gw"
+      recover_vm
+      fails=0
+      continue
+    fi
+
+    if probe; then
+      ((fails > 0)) && log "$(ts) proxy reachable again"
+      fails=0
+      continue
+    fi
+    fails=$((fails + 1))
+    log "$(ts) probe through the proxy failed (${fails}/${WATCHDOG_FAILS})"
+    ((fails < WATCHDOG_FAILS)) && continue
+
+    log "$(ts) proxy is down, renewing the vm lease"
+    recover_vm
+    if probe; then
+      log "$(ts) proxy reachable again"
+      fails=0
+      continue
+    fi
+    log "$(ts) still down after renewing, restarting the tunnel"
+    kill "$pid" 2>/dev/null || true
+    break
+  done
+  wait "$pid" 2>/dev/null || true
   rm -f "$SSH_PIDFILE"
-  die "ssh tunnel exited"
+  die "$(ts) ssh tunnel exited"
 }
 
 stop_tunnel() {
@@ -171,6 +249,12 @@ stop_tunnel() {
     local pid
     pid="$(cat "$SSH_PIDFILE")"
     if kill "$pid" 2>/dev/null; then
+      # wait for the forwards to close, so a following `up` doesn't see the old tunnel
+      local i
+      for i in $(seq 1 20); do
+        port_listening "$SOCKS_PORT" || port_listening "$HTTP_PORT" || break
+        sleep 0.25
+      done
       log "stopped tunnel (pid ${pid})"
     else
       log "tunnel (pid ${pid}) was not running"
@@ -179,6 +263,23 @@ stop_tunnel() {
   else
     log "no tunnel pidfile — nothing to stop"
   fi
+}
+
+# After the Mac joins another network, lima0 keeps the old lease (address and
+# gateway) until it expires, so nothing leaves the VM. Rebind to get one for the
+# current LAN.
+renew_lease() {
+  [[ "$(vm_state)" == Running ]] || { log "vm '${VM_NAME}' is not running — it gets a fresh lease when it boots"; return 0; }
+  log "renewing the dhcp lease on lima0…"
+  limactl shell "$VM_NAME" -- sudo dhcpcd -n lima0 >/dev/null 2>&1 || true
+  local i gw
+  for i in $(seq 1 30); do
+    gw="$(limactl shell "$VM_NAME" -- ip -4 route show default dev lima0 2>/dev/null | awk '{ print $3; exit }')"
+    [[ -n "$gw" ]] && break
+    sleep 0.5
+  done
+  [[ -n "$gw" ]] || die "lima0 got no default route — is the Mac on a network?"
+  log "lima0: $(bridged_ip), gateway ${gw}"
 }
 
 bridged_ip() {
@@ -212,9 +313,11 @@ main() {
     up)     ensure_vm_running; ensure_vm_dns; ensure_http_proxy; ensure_tunnel ;;
     serve)  serve ;;
     down)   stop_tunnel ;;
+    renew)  renew_lease ;;
+    restart) stop_tunnel; ensure_vm_running; renew_lease; ensure_vm_dns; ensure_http_proxy; ensure_tunnel ;;
     status) status ;;
     ip)     bridged_ip ;;
-    *)      die "usage: $0 [up|serve|down|status|ip]" ;;
+    *)      die "usage: $0 [up|serve|down|renew|restart|status|ip]" ;;
   esac
 }
 

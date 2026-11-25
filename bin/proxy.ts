@@ -13,6 +13,8 @@ const USAGE = `Usage: proxy [up|down|status|ip]
   up       start the VM and the tunnel (default): SOCKS5 on 127.0.0.1:1080 and
            HTTP/HTTPS on 127.0.0.1:3128
   down     stop the tunnel (the VM keeps running)
+  restart  stop the tunnel, renew the VM's DHCP lease and start it again; use it after
+           switching networks (Wi-Fi, office, VPN) when requests through the proxy fail
   status   show the VM, proxy and bridged-IP state
   ip       print the VM's bridged-interface IP
   chrome   launch host Chrome through the proxy, with DevTools on 127.0.0.1:9222
@@ -20,9 +22,12 @@ const USAGE = `Usage: proxy [up|down|status|ip]
            with a command, run just that: proxy shell curl https://ifconfig.me
   env      print the proxy variables for this shell: eval "$(proxy env)";
            eval "$(proxy env --unset)" clears them
+  on, off  this shell uses the proxy, or stops using it; needs eval "$(proxy init)" in ~/.zshrc
+  init     print the shell function behind proxy on / proxy off (zsh and bash)
   autostart enable|disable|status
-           start the VM and tunnel when you log in, and restart the tunnel when it drops
-           (a LaunchAgent; enable also starts it now, disable stops the tunnel)
+           start the VM and tunnel when you log in, and keep them working: restart the tunnel
+           when it drops, and renew the VM's lease when the network changes or requests
+           through the proxy fail (a LaunchAgent; enable also starts it now, disable stops it)
   system on|off|status
            set macOS's proxy (HTTP, HTTPS and SOCKS) for the active network service, so apps
            such as Safari, Chrome and the cmux browser go through the VM; while it is on, those
@@ -74,7 +79,7 @@ const AGENT_PLIST = path.join(homedir(), "Library", "LaunchAgents", `${AGENT_LAB
 const AGENT_LOG = path.join(homedir(), "Library", "Logs", "proxy.log");
 const AGENT_TARGET = `gui/${process.getuid?.()}`;
 // Overrides set when enabling are kept for the LaunchAgent, which has no shell environment.
-const AGENT_ENV_VARS = ["LIMA_VM", "SOCKS_BIND", "SOCKS_PORT", "HTTP_PORT", "VM_DNS"];
+const AGENT_ENV_VARS = ["LIMA_VM", "SOCKS_BIND", "SOCKS_PORT", "HTTP_PORT", "VM_DNS", "WATCHDOG_INTERVAL", "WATCHDOG_FAILS", "PROBE_URL"];
 
 const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -227,6 +232,20 @@ switch (command) {
     result = spawnSync(cmd, args, { stdio: "inherit", env: proxyEnv() });
     break;
   }
+  case "init":
+    // A shell function: only the shell itself can change its own environment.
+    console.log(`proxy() {
+  case "$1" in
+    on) local _proxy_env; _proxy_env=$(command proxy env) && eval "$_proxy_env" ;;
+    off) eval "$(command proxy env --unset)" ;;
+    *) command proxy "$@" ;;
+  esac
+}`);
+    process.exit(0);
+  case "on":
+  case "off":
+    console.error(`proxy: "proxy ${command}" changes this shell, so it needs the shell function: eval "$(proxy init)"`);
+    process.exit(2);
   case "env":
     if (rest[0] === "--unset") {
       console.log(`unset ${Object.keys(PROXY_VARS).join(" ")}`);
@@ -235,6 +254,19 @@ switch (command) {
       for (const [name, value] of Object.entries(PROXY_VARS)) console.log(`export ${name}='${value}'`);
     }
     process.exit(0);
+  case "restart":
+    // With autostart on, stop the agent's tunnel, renew the lease, and let `up` kickstart it.
+    if (existsSync(AGENT_PLIST)) {
+      for (const step of ["down", "renew"]) {
+        result = spawnSync("bash", [scripts("start-vm.sh"), step], { stdio: "inherit" });
+        if (result.status !== 0) break;
+      }
+      if (result.status !== 0) break;
+    } else {
+      result = spawnSync("bash", [scripts("start-vm.sh"), "restart"], { stdio: "inherit" });
+      break;
+    }
+  // falls through
   case "up":
     // With autostart on, let launchd run the tunnel so it is restarted when it drops.
     if (existsSync(AGENT_PLIST) && launchctl("kickstart", `${AGENT_TARGET}/${AGENT_LABEL}`).status === 0) {

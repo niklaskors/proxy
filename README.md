@@ -54,11 +54,13 @@ proxy               # start VM + tunnel (same as proxy up)
 proxy chrome        # attach Chrome through the tunnel
 proxy status        # vm / tunnel / bridged-ip state
 proxy down          # stop the tunnel (VM keeps running)
+proxy restart       # down, renew the VM's DHCP lease, up — after switching networks
 
 proxy shell                         # subshell whose traffic uses the tunnel; exit to leave
 proxy shell curl https://ifconfig.me   # one command through the tunnel
 eval "$(proxy env)"                 # this shell uses the tunnel
 eval "$(proxy env --unset)"         # …and stops using it
+proxy on / proxy off                # the same, once ~/.zshrc has: eval "$(proxy init)"
 ```
 
 Open a URL directly: `proxy chrome https://ifconfig.me`
@@ -80,6 +82,11 @@ proxy autostart disable   # stop the tunnel (VM keeps running) and remove the ag
 This installs a LaunchAgent (`~/Library/LaunchAgents/com.user.proxy.plist`, log in
 `~/Library/Logs/proxy.log`) that runs `scripts/start-vm.sh serve`: the VM is started and the tunnel
 kept in the foreground, so launchd restarts it when it drops (after sleep or a network change).
+A watchdog also covers the case where ssh stays up but nothing gets out of the VM (lima0 still holds
+the lease of the previous network): when the Mac's default gateway changes it renews the VM's lease,
+and every `WATCHDOG_INTERVAL` seconds (20) it fetches `PROBE_URL` through the HTTP proxy; after
+`WATCHDOG_FAILS` (2) failures in a row it renews the lease and resets the VM's DNS, and if that
+doesn't help it exits so launchd restarts the tunnel.
 `proxy down` stops it until `proxy up` or the next login. It runs at login, not at boot, since the VM is your
 user's. Overrides such as `SOCKS_PORT` set when enabling are kept in the agent.
 
