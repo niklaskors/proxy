@@ -1,9 +1,9 @@
-#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning --disable-warning=UNDICI-EHPA
 // proxy: host Chrome with the network identity of the Lima "bridge" VM.
 // Node >= 22.18 runs this TypeScript directly; see the README.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,9 @@ const PROXY_VARS: Record<string, string> = {
 
 const listening = (port: string) => spawnSync("nc", ["-z", SOCKS_HOST, port]).status === 0;
 
+// The autostart watchdog's verdict ("ok" or "down: <reason>"); see STATE_FILE in start-vm.sh.
+const STATE_FILE = path.join(homedir(), ".lima", process.env.LIMA_VM ?? "bridge", "proxy.state");
+
 function requireProxy(): void {
   for (const port of [SOCKS_PORT, HTTP_PORT]) {
     if (!listening(port)) {
@@ -70,9 +73,29 @@ function requireProxy(): void {
       process.exit(1);
     }
   }
+  // The ports listen while the VM can't reach anything (e.g. no lease on this network).
+  let state = "";
+  try {
+    state = readFileSync(STATE_FILE, "utf8").trim();
+  } catch {}
+  if (state.startsWith("down")) {
+    console.error(`proxy: the tunnel is up but nothing gets through: ${state.replace(/^down:\s*/, "")}`);
+    console.error(`proxy: after switching networks run: proxy restart (log: ${AGENT_LOG})`);
+    process.exit(1);
+  }
 }
 
-const proxyEnv = (): NodeJS.ProcessEnv => ({ ...process.env, ...PROXY_VARS });
+// NODE_USE_ENV_PROXY makes Node 22 warn on every start that EnvHttpProxyAgent is experimental;
+// silence it via NODE_OPTIONS, added to (and on --unset removed from) whatever is already there.
+const QUIET_PROXY_WARNING = "--disable-warning=UNDICI-EHPA";
+const SH_ADD_NODE_OPTION = `case " $NODE_OPTIONS " in *" ${QUIET_PROXY_WARNING} "*) ;; *) export NODE_OPTIONS="\${NODE_OPTIONS:+$NODE_OPTIONS }${QUIET_PROXY_WARNING}" ;; esac`;
+const SH_REMOVE_NODE_OPTION = `NODE_OPTIONS=" $NODE_OPTIONS "; NODE_OPTIONS="\${NODE_OPTIONS// ${QUIET_PROXY_WARNING} / }"; NODE_OPTIONS="\${NODE_OPTIONS# }"; NODE_OPTIONS="\${NODE_OPTIONS% }"; [ -n "$NODE_OPTIONS" ] || unset NODE_OPTIONS`;
+
+function proxyEnv(): NodeJS.ProcessEnv {
+  const opts = process.env.NODE_OPTIONS ?? "";
+  const nodeOptions = ` ${opts} `.includes(` ${QUIET_PROXY_WARNING} `) ? opts : `${opts} ${QUIET_PROXY_WARNING}`.trim();
+  return { ...process.env, ...PROXY_VARS, NODE_OPTIONS: nodeOptions };
+}
 
 const AGENT_LABEL = "com.user.proxy";
 const AGENT_PLIST = path.join(homedir(), "Library", "LaunchAgents", `${AGENT_LABEL}.plist`);
@@ -249,9 +272,11 @@ switch (command) {
   case "env":
     if (rest[0] === "--unset") {
       console.log(`unset ${Object.keys(PROXY_VARS).join(" ")}`);
+      console.log(SH_REMOVE_NODE_OPTION);
     } else {
       requireProxy();
       for (const [name, value] of Object.entries(PROXY_VARS)) console.log(`export ${name}='${value}'`);
+      console.log(SH_ADD_NODE_OPTION);
     }
     process.exit(0);
   case "restart":

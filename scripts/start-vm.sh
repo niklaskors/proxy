@@ -30,9 +30,18 @@ SSH_CONFIG="${LIMA_DIR}/ssh.config"
 SSH_HOST="lima-${VM_NAME}"
 SSH_PIDFILE="${LIMA_DIR}/socks.pid"
 SSH_LOG="${LIMA_DIR}/socks.log"
+# Whether traffic gets through the tunnel, for `proxy env` / `proxy on`, which
+# only see that the ports listen: "ok", or "down: <reason>". Written by the serve
+# watchdog and lease renewals; absent when nothing watches the tunnel.
+STATE_FILE="${LIMA_DIR}/proxy.state"
 
 log() { printf '%s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
+
+set_state() { printf '%s\n' "$*" >"$STATE_FILE"; }
+state_is_down() { [[ "$(cat "$STATE_FILE" 2>/dev/null)" == down:* ]]; }
+# Record why the proxy is down, then die with the same reason.
+die_down() { set_state "down: $*"; die "$*"; }
 
 vm_state() {
   limactl list 2>/dev/null | awk -v vm="$VM_NAME" '$1 == vm { print $2 }'
@@ -84,8 +93,7 @@ ensure_vm_running() {
 # public ones). Fall back to the gateway when the lease names none.
 ensure_vm_dns() {
   local gw dns
-  gw="$(limactl shell "$VM_NAME" -- ip -4 route show default dev lima0 2>/dev/null |
-    awk '{ print $3; exit }')" || return 0
+  gw="$(lima0_gateway)" || return 0
   [[ -n "$gw" ]] || return 0
   dns="${VM_DNS:-$(limactl shell "$VM_NAME" -- sudo dhcpcd -U -4 lima0 2>/dev/null |
     sed -n "s/^domain_name_servers='\{0,1\}\([^']*\)'\{0,1\}$/\1/p")}"
@@ -195,7 +203,7 @@ serve() {
   ssh "${TUNNEL_ARGS[@]}" &
   local pid=$! sleeper=""
   echo "$$" >"$SSH_PIDFILE"
-  trap 'kill "$pid" $sleeper 2>/dev/null; rm -f "$SSH_PIDFILE"; exit 0' TERM INT
+  trap 'kill "$pid" $sleeper 2>/dev/null; rm -f "$SSH_PIDFILE" "$STATE_FILE"; exit 0' TERM INT
 
   local fails=0 gw last_gw
   last_gw="$(host_gateway)"
@@ -221,6 +229,7 @@ serve() {
 
     if probe; then
       ((fails > 0)) && log "$(ts) proxy reachable again"
+      set_state ok
       fails=0
       continue
     fi
@@ -228,10 +237,13 @@ serve() {
     log "$(ts) probe through the proxy failed (${fails}/${WATCHDOG_FAILS})"
     ((fails < WATCHDOG_FAILS)) && continue
 
+    # keep a more specific reason from a failed lease renewal
+    state_is_down || set_state "down: requests through the proxy fail"
     log "$(ts) proxy is down, renewing the vm lease"
     recover_vm
     if probe; then
       log "$(ts) proxy reachable again"
+      set_state ok
       fails=0
       continue
     fi
@@ -265,20 +277,44 @@ stop_tunnel() {
   fi
 }
 
+DHCP_TIMEOUT="${DHCP_TIMEOUT:-30}" # seconds to wait for a lease on lima0
+
+# The router lima0's default route goes through, or nothing. Only a `via`
+# route counts: without a lease dhcpcd adds a link-local one ("default dev
+# lima0 scope link"), which has no gateway and leads nowhere.
+lima0_gateway() {
+  limactl shell "$VM_NAME" -- ip -4 route show default dev lima0 2>/dev/null |
+    awk '{ for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }'
+}
+
+# Whether lima0's gateway answers ARP, i.e. it is on the LAN lima0 is on now.
+# ARP rather than ping: routers that drop ICMP still answer it.
+lima0_gateway_reachable() {
+  limactl shell "$VM_NAME" -- sudo arping -c 2 -w 3 -I lima0 "$1" 2>/dev/null |
+    grep -q 'Received [1-9]'
+}
+
 # After the Mac joins another network, lima0 keeps the old lease (address and
-# gateway) until it expires, so nothing leaves the VM. Rebind to get one for the
-# current LAN.
+# gateway) until it expires, so nothing leaves the VM. A rebind (dhcpcd -n) does
+# not fix that: it asks to keep the old address, which the new LAN's server
+# usually ignores rather than refuses, so the stale lease stays. Release it and
+# discover a new one, then check that the new gateway actually answers.
 renew_lease() {
   [[ "$(vm_state)" == Running ]] || { log "vm '${VM_NAME}' is not running — it gets a fresh lease when it boots"; return 0; }
   log "renewing the dhcp lease on lima0…"
-  limactl shell "$VM_NAME" -- sudo dhcpcd -n lima0 >/dev/null 2>&1 || true
-  local i gw
-  for i in $(seq 1 30); do
-    gw="$(limactl shell "$VM_NAME" -- ip -4 route show default dev lima0 2>/dev/null | awk '{ print $3; exit }')"
+  limactl shell "$VM_NAME" -- sudo sh -c 'dhcpcd -k lima0; dhcpcd lima0' >/dev/null 2>&1 || true
+  local i gw=""
+  for i in $(seq 1 $((DHCP_TIMEOUT * 2))); do
+    gw="$(lima0_gateway)"
     [[ -n "$gw" ]] && break
     sleep 0.5
   done
-  [[ -n "$gw" ]] || die "lima0 got no default route — is the Mac on a network?"
+  [[ -n "$gw" ]] ||
+    die_down "lima0 got no dhcp lease within ${DHCP_TIMEOUT}s — this network's dhcp server doesn't answer the vm (only a link-local address)"
+  lima0_gateway_reachable "$gw" ||
+    die_down "lima0 got gateway ${gw} but it doesn't answer — the lease doesn't match this network"
+  # a fresh lease; the watchdog's next probe says whether traffic gets through
+  rm -f "$STATE_FILE"
   log "lima0: $(bridged_ip), gateway ${gw}"
 }
 
@@ -305,16 +341,18 @@ status() {
   local ip
   ip="$(bridged_ip || true)"
   echo "vm ip:  ${ip:-(lima0 has no address)}"
+  echo "proxy:  $(cat "$STATE_FILE" 2>/dev/null || echo "unknown (no watchdog result)")"
 }
 
 main() {
   require_instance
   case "${1:-up}" in
-    up)     ensure_vm_running; ensure_vm_dns; ensure_http_proxy; ensure_tunnel ;;
+    # without serve nothing watches the tunnel, so drop any old watchdog result
+    up)     ensure_vm_running; ensure_vm_dns; ensure_http_proxy; ensure_tunnel; rm -f "$STATE_FILE" ;;
     serve)  serve ;;
-    down)   stop_tunnel ;;
+    down)   stop_tunnel; rm -f "$STATE_FILE" ;;
     renew)  renew_lease ;;
-    restart) stop_tunnel; ensure_vm_running; renew_lease; ensure_vm_dns; ensure_http_proxy; ensure_tunnel ;;
+    restart) stop_tunnel; ensure_vm_running; renew_lease; ensure_vm_dns; ensure_http_proxy; ensure_tunnel; rm -f "$STATE_FILE" ;;
     status) status ;;
     ip)     bridged_ip ;;
     *)      die "usage: $0 [up|serve|down|renew|restart|status|ip]" ;;
