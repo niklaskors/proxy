@@ -61,7 +61,8 @@ provision:
     conf=/etc/dhcpcd.conf
     if ! grep -q '^# proxy: route metrics' "$conf"; then
       printf '\n# proxy: route metrics\ninterface lima0\nmetric 100\ninterface eth0\nmetric 200\n' >>"$conf"
-      dhcpcd -n lima0 >/dev/null 2>&1 || true
+      # the boot starts lima0's dhcpcd with -4, which has its own pidfile
+      dhcpcd -4 -n lima0 >/dev/null 2>&1 || dhcpcd -n lima0 >/dev/null 2>&1 || true
       dhcpcd -n eth0 >/dev/null 2>&1 || true
     fi
 # Alpine's sshd has no PAM, so it refuses even key logins for an account whose

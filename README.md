@@ -87,6 +87,17 @@ the lease of the previous network): when the Mac's default gateway changes it re
 and every `WATCHDOG_INTERVAL` seconds (20) it fetches `PROBE_URL` through the HTTP proxy; after
 `WATCHDOG_FAILS` (2) failures in a row it renews the lease and resets the VM's DNS, and if that
 doesn't help it exits so launchd restarts the tunnel.
+
+Some networks' DHCP servers don't answer the VM at all (it ends up with only a link-local address).
+For those, put an address in `~/.lima/bridge/static`, one network per line: the Mac's default gateway
+on that network, then the address and prefix for `lima0`. It is used when no lease arrives within
+`STATIC_DHCP_TIMEOUT` seconds (10) and nothing else on the LAN answers for it; the gateway and DNS
+servers are the Mac's.
+
+```
+192.168.0.1 192.168.30.77/19
+```
+
 `proxy down` stops it until `proxy up` or the next login. It runs at login, not at boot, since the VM is your
 user's. Overrides such as `SOCKS_PORT` set when enabling are kept in the agent.
 

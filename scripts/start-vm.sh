@@ -97,12 +97,21 @@ ensure_vm_dns() {
   [[ -n "$gw" ]] || return 0
   dns="${VM_DNS:-$(limactl shell "$VM_NAME" -- sudo dhcpcd -U -4 lima0 2>/dev/null |
     sed -n "s/^domain_name_servers='\{0,1\}\([^']*\)'\{0,1\}$/\1/p")}"
-  dns="${dns:-$gw}"
+  local from=dhcp
+  # No lease (static address): the Mac is on the same LAN, so use its resolvers.
+  if [[ -z "$dns" && "$gw" == "$(host_gateway)" ]]; then
+    dns="$(host_dns)"
+    from="static, the mac's dhcp servers"
+  fi
+  if [[ -z "$dns" ]]; then
+    dns="$gw"
+    from=gateway
+  fi
   local conf
   conf="$(printf 'nameserver %s\n' $dns)"
   limactl shell "$VM_NAME" -- sudo sh -c "
     [ \"\$(cat /etc/resolv.conf)\" = '${conf}' ] || printf '%s\n' '${conf}' > /etc/resolv.conf"
-  log "vm dns via ${dns// /, } (lima0 $([[ "$dns" == "$gw" ]] && echo gateway || echo dhcp))"
+  log "vm dns via ${dns// /, } (lima0 ${from})"
 }
 
 # tinyproxy in the VM, on its loopback only (the ssh -L forward reaches it).
@@ -171,6 +180,15 @@ probe() {
 
 host_gateway() {
   route -n get default 2>/dev/null | awk '/gateway:/ { print $2; exit }'
+}
+
+# The DNS servers from the Mac's own DHCP lease, space-separated, or nothing.
+host_dns() {
+  local dev
+  dev="$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')"
+  [[ -n "$dev" ]] || return 0
+  ipconfig getpacket "$dev" 2>/dev/null |
+    sed -n 's/^domain_name_server (ip_mult): {\(.*\)}$/\1/p' | tr -d ','
 }
 
 # Renew lima0's lease and redo DNS/tinyproxy; in a subshell, since die exits.
@@ -278,6 +296,7 @@ stop_tunnel() {
 }
 
 DHCP_TIMEOUT="${DHCP_TIMEOUT:-30}" # seconds to wait for a lease on lima0
+STATIC_DHCP_TIMEOUT="${STATIC_DHCP_TIMEOUT:-10}" # the same, when STATIC_FILE has an address for this network
 
 # The router lima0's default route goes through, or nothing. Only a `via`
 # route counts: without a lease dhcpcd adds a link-local one ("default dev
@@ -294,23 +313,67 @@ lima0_gateway_reachable() {
     grep -q 'Received [1-9]'
 }
 
+# Addresses for networks whose DHCP server doesn't answer the VM, one per line:
+#   <the Mac's default gateway on that network> <address for lima0>/<prefix>
+STATIC_FILE="${LIMA_DIR}/static"
+
+# The static address configured for the network the Mac is on now, or nothing.
+static_address() {
+  local gw
+  gw="$(host_gateway)"
+  [[ -n "$gw" && -f "$STATIC_FILE" ]] || return 0
+  awk -v gw="$gw" '$1 == gw && $2 ~ /\// { print $2; exit }' "$STATIC_FILE"
+}
+
+# Give lima0 the static address for this network; the gateway is the Mac's.
+use_static_address() {
+  local addr="$1" gw
+  gw="$(host_gateway)"
+  limactl shell "$VM_NAME" -- sudo sh -c "
+    if arping -D -c 2 -w 3 -I lima0 '${addr%/*}' >/dev/null 2>&1; then
+      ip addr add '${addr}' brd + dev lima0 &&
+        ip route replace default via '${gw}' dev lima0 src '${addr%/*}' metric 100
+    else
+      exit 3
+    fi" >/dev/null 2>&1 ||
+    die_down "lima0 got no dhcp lease and the static address ${addr} (${STATIC_FILE}) is in use or couldn't be set"
+  log "no dhcp lease on lima0, using the static address ${addr} from ${STATIC_FILE}"
+}
+
 # After the Mac joins another network, lima0 keeps the old lease (address and
 # gateway) until it expires, so nothing leaves the VM. A rebind (dhcpcd -n) does
 # not fix that: it asks to keep the old address, which the new LAN's server
 # usually ignores rather than refuses, so the stale lease stays. Release it and
 # discover a new one, then check that the new gateway actually answers.
+#
+# The VM's boot starts dhcpcd for lima0 with -4, and that instance has its own
+# pidfile: a plain `dhcpcd -k lima0` doesn't find it ("dhcpcd is not running"),
+# so the stale lease stayed and a second dhcpcd was started next to it. Release
+# both kinds, drop what is left (static addresses), and start it as the boot does.
 renew_lease() {
   [[ "$(vm_state)" == Running ]] || { log "vm '${VM_NAME}' is not running — it gets a fresh lease when it boots"; return 0; }
   log "renewing the dhcp lease on lima0…"
-  limactl shell "$VM_NAME" -- sudo sh -c 'dhcpcd -k lima0; dhcpcd lima0' >/dev/null 2>&1 || true
+  limactl shell "$VM_NAME" -- sudo sh -c '
+    dhcpcd -4 -k lima0; dhcpcd -k lima0
+    for i in $(seq 1 20); do ls /run/dhcpcd/lima0*.pid >/dev/null 2>&1 || break; sleep 0.25; done
+    ip -4 addr flush dev lima0 scope global
+    dhcpcd -4 -b lima0' >/dev/null 2>&1 || true
+  local static timeout="$DHCP_TIMEOUT"
+  static="$(static_address)"
+  # with a static address to fall back on, a server that answers does so quickly
+  [[ -n "$static" ]] && timeout="$STATIC_DHCP_TIMEOUT"
   local i gw=""
-  for i in $(seq 1 $((DHCP_TIMEOUT * 2))); do
+  for i in $(seq 1 $((timeout * 2))); do
     gw="$(lima0_gateway)"
     [[ -n "$gw" ]] && break
     sleep 0.5
   done
+  if [[ -z "$gw" && -n "$static" ]]; then
+    use_static_address "$static"
+    gw="$(lima0_gateway)"
+  fi
   [[ -n "$gw" ]] ||
-    die_down "lima0 got no dhcp lease within ${DHCP_TIMEOUT}s — this network's dhcp server doesn't answer the vm (only a link-local address)"
+    die_down "lima0 got no dhcp lease within ${timeout}s — this network's dhcp server doesn't answer the vm (only a link-local address); a static address can be set in ${STATIC_FILE}"
   lima0_gateway_reachable "$gw" ||
     die_down "lima0 got gateway ${gw} but it doesn't answer — the lease doesn't match this network"
   # a fresh lease; the watchdog's next probe says whether traffic gets through
@@ -318,10 +381,11 @@ renew_lease() {
   log "lima0: $(bridged_ip), gateway ${gw}"
 }
 
+# lima0's address; the link-local one dhcpcd adds without a lease only if it is all there is.
 bridged_ip() {
   require_instance
   limactl shell "$VM_NAME" -- ip -4 -o addr show lima0 2>/dev/null |
-    awk '{ print $4 }' | head -n1
+    awk '{ print $4 }' | sort -t. -k1,1n | awk '$1 !~ /^169\.254\./ { print; found = 1; exit } { ll = $1 } END { if (!found && ll) print ll }'
 }
 
 status() {
